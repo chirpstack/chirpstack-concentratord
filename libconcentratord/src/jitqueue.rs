@@ -252,9 +252,14 @@ impl<T: TxPacket + Copy> Queue<T> {
         }
 
         // Is it too late to send this packet?
+        // The concentrator_count rolls over every 2^32 us (~ 71 minutes). A packet in the past is
+        // therefore seen as a packet up to one rollover in the future. As a packet can only be
+        // scheduled up to tx_max_advance_delay in the future, more than half a rollover means that
+        // the packet is in the past.
         if item.linear_count < linear_count
             || item.linear_count - linear_count
                 < self.tx_start_delay + self.tx_margin_delay + self.tx_jit_delay
+            || item.linear_count - linear_count >= Duration::from_micros(1 << 31)
         {
             warn!(
                 "Too late to enqueue packet, downlink_id: {}, counter_us: {}, current_counter_us: {}",
@@ -624,5 +629,85 @@ mod tests {
 
         let item = q.pop(0_u32.wrapping_sub(100));
         assert!(item.is_some());
+    }
+
+    // Returns a downlink with a time on air of 100ms, which must be sent at the given count_us.
+    fn get_tx_packet(tx_mode: TxMode, count_us: u32) -> TxPacketMock {
+        TxPacketMock {
+            time_on_air: Duration::from_millis(100),
+            tx_mode,
+            count_us,
+            frequency: 868100000,
+            tx_power: 14,
+        }
+    }
+
+    #[test]
+    fn test_enqueue_too_late_too_early() {
+        let too_late = Err(gw::TxAckStatus::TooLate);
+        let too_early = Err(gw::TxAckStatus::TooEarly);
+        // One second before the u32 rollover.
+        let before_rollover = 0_u32.wrapping_sub(1_000_000);
+
+        // (name, concentrator_count, count_us, expected)
+        let tests = [
+            ("1us late", 100_000_000, 99_999_999, too_late),
+            ("10s late", 100_000_000, 90_000_000, too_late),
+            ("30min late", 2_000_000_000, 200_000_000, too_late),
+            ("2s late, rollover", 1_000_000, before_rollover, too_late),
+            ("now", 100_000_000, 100_000_000, too_late),
+            ("42.499ms ahead", 100_000_000, 100_042_499, too_late),
+            ("42.5ms ahead", 100_000_000, 100_042_500, Ok(())),
+            ("1s ahead", 100_000_000, 101_000_000, Ok(())),
+            ("2s ahead, rollover", before_rollover, 1_000_000, Ok(())),
+            ("512s ahead", 100_000_000, 612_000_000, Ok(())),
+            ("512s + 1us ahead", 100_000_000, 612_000_001, too_early),
+            ("30min ahead", 100_000_000, 1_900_000_000, too_early),
+            // A difference of half a rollover is the point where the future becomes the past.
+            ("2^31 - 1 us ahead", 0, (1 << 31) - 1, too_early),
+            ("2^31 us ahead", 0, 1 << 31, too_late),
+        ];
+
+        for (name, concentrator_count, count_us, expected) in tests {
+            for tx_mode in [TxMode::Timestamped, TxMode::OnGPS] {
+                let mut q: Queue<TxPacketMock> = Queue::new(1, None);
+                assert_eq!(
+                    expected,
+                    q.enqueue(concentrator_count, get_tx_packet(tx_mode, count_us)),
+                    "{}, tx_mode: {:?}",
+                    name,
+                    tx_mode
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_enqueue_too_late_during_tx() {
+        let mut q: Queue<TxPacketMock> = Queue::new(3, None);
+
+        // The first packet is transmitted from 2.0s until 2.1s, the second one stays in the queue.
+        q.enqueue(1_000_000, get_tx_packet(TxMode::Timestamped, 2_000_000))
+            .unwrap();
+        q.enqueue(1_000_000, get_tx_packet(TxMode::Timestamped, 3_000_000))
+            .unwrap();
+        assert!(q.pop(1_990_000).is_some());
+
+        // Scheduled before and during the transmission.
+        for count_us in [1_500_000, 2_020_000] {
+            assert_eq!(
+                Err(gw::TxAckStatus::TooLate),
+                q.enqueue(2_050_000, get_tx_packet(TxMode::Timestamped, count_us))
+            );
+        }
+
+        // In the future, but the transmission has not finished in time.
+        assert_eq!(
+            Err(gw::TxAckStatus::CollisionPacket),
+            q.enqueue(2_050_000, get_tx_packet(TxMode::Timestamped, 2_120_000))
+        );
+
+        // The packet in the queue is not affected.
+        assert_eq!(3_000_000, q.pop(2_990_000).unwrap().get_count_us());
     }
 }
